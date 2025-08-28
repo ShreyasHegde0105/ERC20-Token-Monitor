@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"sync"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -162,7 +163,6 @@ func monitorTokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate request
 	if req.TokenAddress == "" {
 		http.Error(w, "Token address is required", http.StatusBadRequest)
 		return
@@ -173,72 +173,106 @@ func monitorTokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get transfer events
-	go func(request MonitorRequest) {
-		logs, err := GetTransferEvents(client, req.TokenAddress, req.StartBlock, req.EndBlock)
-		if err != nil {
-			log.Printf("Failed to get logs: %v", err)
-			// http.Error(w, "Failed to get transfer events", http.StatusInternalServerError)
-			return
-		}
+const chunk = 1000
+const maxConcurrent = 3 
+var allTransactions []models.TokenTransaction
+var allResponses []TransactionResponse
+var wg sync.WaitGroup
+var mu sync.Mutex
 
-		// Process and save transactions
-		var transactions []models.TokenTransaction
-		var transactionResponses []TransactionResponse
+semaphore := make(chan struct{}, maxConcurrent)
+for chunkStart := req.StartBlock; chunkStart < req.EndBlock; chunkStart += chunk {
+    chunkEnd := chunkStart + chunk - 1
+    if chunkEnd > req.EndBlock {
+        chunkEnd = req.EndBlock
+    }
 
-		for _, vLog := range logs {
-			from, to, value, err := ParseTransferLog(vLog)
-			if err != nil {
-				log.Printf("Failed to parse log: %v", err)
-				continue
-			}
+    wg.Add(1) 
 
-			// Create transaction model
-			transaction := models.TokenTransaction{
-				TxHash:       vLog.TxHash.Hex(),
-				TokenAddress: req.TokenAddress,
-				FromAddress:  from.Hex(),
-				ToAddress:    to.Hex(),
-				Value:        value.String(),
-				BlockNumber:  vLog.BlockNumber,
-				BlockHash:    vLog.BlockHash.Hex(),
-				LogIndex:     vLog.Index,
-				Timestamp:    time.Now(),
-			}
+    go func(start, end uint64) {
+        defer wg.Done() 
+        semaphore <- struct{}{}
+        defer func() { <-semaphore }() 
 
-			transactions = append(transactions, transaction)
+        log.Printf("Goroutine processing chunk %d to %d", start, end)
 
-			// Create response object
-			transactionResponse := TransactionResponse{
-				TxHash:       transaction.TxHash,
-				TokenAddress: transaction.TokenAddress,
-				FromAddress:  transaction.FromAddress,
-				ToAddress:    transaction.ToAddress,
-				Value:        transaction.Value,
-				BlockNumber:  transaction.BlockNumber,
-				BlockHash:    transaction.BlockHash,
-				LogIndex:     transaction.LogIndex,
-				Timestamp:    transaction.Timestamp.Format(time.RFC3339),
-			}
-			transactionResponses = append(transactionResponses, transactionResponse)
-		}
+        // 1. FETCH logs for this chunk
+        chunkLogs, err := GetTransferEvents(client, req.TokenAddress, start, end)
+        if err != nil {
+            log.Printf("Failed to get logs for chunk %d to %d: %v", start, end, err)
+            return
+        }
 
-		// Save transactions to database
-		if len(transactions) > 0 {
-			if err := db.SaveTransactions(transactions); err != nil {
-				log.Printf("Failed to save transactions: %v", err)
-				// http.Error(w, "Failed to save transactions", http.StatusInternalServerError)
-				return
-			}
-		}
-	}(req)
+        // 2. PARSE logs into transactions
+        var chunkTransactions []models.TokenTransaction
+        var chunkResponses []TransactionResponse
 
+        for _, vLog := range chunkLogs {
+            from, to, value, err := ParseTransferLog(vLog)
+            if err != nil {
+                log.Printf("Failed to parse log: %v", err)
+                continue
+            }
+
+            transaction := models.TokenTransaction{
+                TxHash:       vLog.TxHash.Hex(),
+                TokenAddress: req.TokenAddress,
+                FromAddress:  from.Hex(),
+                ToAddress:    to.Hex(),
+                Value:        value.String(),
+                BlockNumber:  vLog.BlockNumber,
+                BlockHash:    vLog.BlockHash.Hex(),
+                LogIndex:     vLog.Index,
+                Timestamp:    time.Now(),
+            }
+
+            chunkTransactions = append(chunkTransactions, transaction)
+
+            transactionResponse := TransactionResponse{
+                TxHash:       transaction.TxHash,
+                TokenAddress: transaction.TokenAddress,
+                FromAddress:  transaction.FromAddress,
+                ToAddress:    transaction.ToAddress,
+                Value:        transaction.Value,
+                BlockNumber:  transaction.BlockNumber,
+                BlockHash:    transaction.BlockHash,
+                LogIndex:     transaction.LogIndex,
+                Timestamp:    transaction.Timestamp.Format(time.RFC3339),
+            }
+            chunkResponses = append(chunkResponses, transactionResponse)
+        }
+
+        // 3. STORE to database
+        if len(chunkTransactions) > 0 {
+            if err := db.SaveTransactions(chunkTransactions); err != nil {
+                log.Printf("Failed to save transactions for chunk %d-%d: %v", start, end, err)
+                return
+            }
+        }
+        mu.Lock() 
+        allTransactions = append(allTransactions, chunkTransactions...)
+        allResponses = append(allResponses, chunkResponses...)
+        mu.Unlock() 
+
+        log.Printf("Chunk %d-%d completed: %d transactions", start, end, len(chunkTransactions))
+
+    }(chunkStart, chunkEnd) 
+}
+
+log.Printf("Waiting for all %d chunks to complete...", (req.EndBlock-req.StartBlock+chunk-1)/chunk)
+wg.Wait()
+log.Printf("All chunks completed! Total: %d transactions", len(allTransactions))
+
+transactions := allTransactions
+transactionResponses := allResponses
+
+	
 	response := APIResponse{
 		Success: true,
-		// Message: fmt.Sprintf("Successfully monitored %d transactions", len(transactions)),
-		Message: fmt.Sprintf("Monitoring started for token %s from block %d to %d", req.TokenAddress, req.StartBlock, req.EndBlock),
-		// Data:    transactionResponses,
-		// Count:   len(transactions),
+		Message: fmt.Sprintf("Successfully monitored %d transactions", len(transactions)),
+		// Message: fmt.Sprintf("Monitoring started for token %s from block %d to %d", req.TokenAddress, req.StartBlock, req.EndBlock),
+		Data:    transactionResponses,
+		Count:   len(transactions),
 	}
 
 	json.NewEncoder(w).Encode(response)
@@ -246,13 +280,11 @@ func monitorTokenHandler(w http.ResponseWriter, r *http.Request) {
 
 func getTransactionsHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-
-	// Get query parameters
 	limitStr := r.URL.Query().Get("limit")
 	offsetStr := r.URL.Query().Get("offset")
 
-	limit := 100 // default limit
-	offset := 0  // default offset
+	limit := 100 
+	offset := 0  
 
 	if limitStr != "" {
 		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 {
@@ -266,7 +298,6 @@ func getTransactionsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Get transactions from database
 	transactions, err := db.GetTransactions(limit, offset)
 	if err != nil {
 		log.Printf("Failed to get transactions: %v", err)
@@ -274,7 +305,6 @@ func getTransactionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert to response format
 	var responses []TransactionResponse
 	for _, tx := range transactions {
 		response := TransactionResponse{
@@ -311,7 +341,6 @@ func getTransactionsByTokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get query parameters
 	limitStr := r.URL.Query().Get("limit")
 	offsetStr := r.URL.Query().Get("offset")
 
@@ -330,7 +359,6 @@ func getTransactionsByTokenHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Get transactions for specific token
 	transactions, err := db.GetTransactionsByToken(tokenAddress, limit, offset)
 	if err != nil {
 		log.Printf("Failed to get transactions for token %s: %v", tokenAddress, err)
@@ -338,7 +366,6 @@ func getTransactionsByTokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert to response format
 	var responses []TransactionResponse
 	for _, tx := range transactions {
 		response := TransactionResponse{
@@ -413,12 +440,9 @@ func GetTransferEvents(client *ethclient.Client, tokenAddress string, startBlock
 	return logs, err
 }
 
-// transaction function for wallet transaction history ( transaction by wallet )
-
 func getTransactionsByWalletHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// Get wallet address from URL
 	vars := mux.Vars(r)
 	walletAddress := vars["walletAddress"]
 
@@ -427,12 +451,11 @@ func getTransactionsByWalletHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get query parameters for pagination
 	limitStr := r.URL.Query().Get("limit")
 	offsetStr := r.URL.Query().Get("offset")
 
-	limit := 100 // default limit
-	offset := 0  // default offset
+	limit := 100 
+	offset := 0 
 
 	if limitStr != "" {
 		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 {
@@ -446,7 +469,6 @@ func getTransactionsByWalletHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Get transactions for wallet from database
 	transactions, err := db.GetTransactionsByWallet(walletAddress, limit, offset)
 	if err != nil {
 		log.Printf("Failed to get transactions for wallet %s: %v", walletAddress, err)
@@ -454,7 +476,6 @@ func getTransactionsByWalletHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert to response format
 	var responses []TransactionResponse
 	for _, tx := range transactions {
 		response := TransactionResponse{
